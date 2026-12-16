@@ -1,39 +1,39 @@
 :root {
-  --bg-page: #eaedf2;
+  --bg-page: #edecec;
   --bg-surface: #ffffff;
-  --bg-sidebar: #f6f8fb;
-  --bg-header: #0f172a;
-  --bg-subtle: #e5eaf1;
-  --bg-canvas: #eef2f8;
-  --text-main: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #526277;
-  --border-light: #cbd5e1;
-  --border-strong: #94a3b8;
-  --brand: #0f766e;
-  --brand-hover: #115e59;
-  --brand-soft: #ccfbf1;
-  --brand-soft-text: #065f46;
-  --font-sans: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+  --bg-sidebar: #fafafa;
+  --bg-header: #09090b;
+  --bg-subtle: #f4f4f5;
+  --bg-canvas: #f4f4f5;
+  --text-main: #09090b;
+  --text-secondary: #3f3f46;
+  --text-muted: #71717a;
+  --border-light: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --brand: #fd3a25;
+  --brand-hover: #e02e1b;
+  --brand-soft: rgba(253, 58, 37, 0.1);
+  --brand-soft-text: #c82312;
+  --font-sans: 'Urbanist', 'Roboto', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'Cascadia Code', Consolas, 'Courier New', monospace;
 }
 
 [data-theme='dark'] {
-  --bg-page: #0b1120;
-  --bg-surface: #111827;
-  --bg-sidebar: #111827;
-  --bg-header: #020617;
-  --bg-subtle: #1e293b;
-  --bg-canvas: #0f172a;
-  --text-main: #f1f5f9;
-  --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
-  --border-light: #1e293b;
-  --border-strong: #334155;
-  --brand: #14b8a6;
-  --brand-hover: #2dd4bf;
-  --brand-soft: rgba(20, 184, 166, 0.16);
-  --brand-soft-text: #5eead4;
+  --bg-page: #09090b;
+  --bg-surface: #18181b;
+  --bg-sidebar: #111114;
+  --bg-header: #09090b;
+  --bg-subtle: #27272a;
+  --bg-canvas: #141417;
+  --text-main: #fafafa;
+  --text-secondary: #d4d4d8;
+  --text-muted: #a1a1aa;
+  --border-light: #27272a;
+  --border-strong: #3f3f46;
+  --brand: #fd3a25;
+  --brand-hover: #ff5845;
+  --brand-soft: rgba(253, 58, 37, 0.16);
+  --brand-soft-text: #ff7a6b;
 }
 
 * { box-sizing: border-box; }
@@ -54,11 +54,11 @@ body { margin: 0; font-family: var(--font-sans); background: var(--bg-page); col
 
 .brand-area { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
 .brand-title { font-weight: 800; font-size: 0.98rem; white-space: nowrap; }
-.brand-sub { font-size: 0.72rem; background: rgba(45, 212, 191, 0.16); color: #5eead4; padding: 2px 8px; border-radius: 99px; border: 1px solid rgba(45, 212, 191, 0.3); white-space: nowrap; }
+.brand-sub { font-size: 0.72rem; background: rgba(253, 58, 37, 0.16); color: #ff7a6b; padding: 2px 9px; border-radius: 99px; border: 1px solid rgba(253, 58, 37, 0.35); white-space: nowrap; }
 
-.mode-switcher { display: flex; background: rgba(255,255,255,0.08); border-radius: 8px; padding: 3px; gap: 3px; }
-.mode-btn { background: transparent; border: none; color: #cbd5e1; padding: 6px 12px; border-radius: 6px; font-weight: 700; font-size: 0.82rem; cursor: pointer; }
-.mode-btn.active { background: #0f766e; color: #ffffff; }
+.mode-switcher { display: flex; background: rgba(255,255,255,0.08); border-radius: 999px; padding: 3px; gap: 3px; }
+.mode-btn { background: transparent; border: none; color: #d4d4d8; padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; cursor: pointer; }
+.mode-btn.active { background: #fd3a25; color: #ffffff; }
 
 .header-tools { display: flex; align-items: center; gap: 0.45rem; flex-wrap: nowrap; }
 .hdr-select { background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 5px 8px; font-size: 0.8rem; max-width: 210px; }

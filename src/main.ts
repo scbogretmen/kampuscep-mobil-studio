@@ -1,30 +1,51 @@
 import './style.css';
-import { COMPONENT_PALETTE, STARTER_TEMPLATES } from './templates';
+import { COMPONENT_PALETTE, isContainerType } from './palette';
 import {
   createRuntimeState,
   exportStandaloneHtml,
-  exprToReadable,
   generateJsPreview,
+  generatePythonPreview,
+  getScreenPropsMap,
+  getTinyDbEntries,
+  pushLog,
+  TINYDB_PREFIX,
   triggerEvent,
+  type RuntimeCallbacks,
   type RuntimeState,
 } from './runtime';
-import type {
-  ComponentInstance,
-  ComponentType,
-  EventHatBlock,
-  StatementBlock,
-  StudioProject,
-  ValueExpr,
+import { STARTER_TEMPLATES } from './templates';
+import {
+  migrateProject,
+  type ComponentInstance,
+  type ComponentType,
+  type EventHatBlock,
+  type EventTypeName,
+  type PaletteGroup,
+  type ScreenDef,
+  type StatementBlock,
+  type StudioProject,
 } from './types';
+import { renderBlocksWorkspace, resolveTargetBody } from './ui/blocksView';
+import { renderPhoneScreen } from './ui/phoneRenderer';
 
-const STORAGE_KEY = 'kampuscep_mobil_studio_project_v1';
+const STORAGE_KEY = 'kampuscep_mobil_studio_project_v2';
+const LEGACY_STORAGE_KEY = 'kampuscep_mobil_studio_project_v1';
+const THEME_KEY = 'kampuscep_studio_theme';
+
+function esc(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function uid(prefix: string): string {
+  return `${prefix}_${Math.random().toString(36).slice(2, 7)}`;
+}
 
 function loadInitialProject(): StudioProject {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as StudioProject;
-      if (parsed && Array.isArray(parsed.components)) return parsed;
+    const raw2 = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (raw2) {
+      const migrated = migrateProject(JSON.parse(raw2));
+      if (migrated) return migrated;
     }
   } catch {
     // ignore
@@ -32,13 +53,49 @@ function loadInitialProject(): StudioProject {
   return structuredClone(STARTER_TEMPLATES[1].project);
 }
 
+// Restore saved theme
+try {
+  if (localStorage.getItem(THEME_KEY) === 'dark') {
+    document.documentElement.setAttribute('data-theme', 'dark');
+  }
+} catch {
+  // ignore
+}
+
 let project: StudioProject = loadInitialProject();
 let activeTab: 'designer' | 'blocks' | 'code' = 'designer';
-let selectedCompId: string = project.components[0]?.id || '';
-let selectedEventId: string = project.events[0]?.id || '';
+let codeLang: 'js' | 'python' = 'js';
+let leftSubTab: 'palette' | 'tree' = 'palette';
+let paletteQuery = '';
+let drawerQuery = '';
+let debugTab: 'console' | 'vars' | 'tinydb' = 'console';
+let deviceSize: 'sm' | 'md' | 'lg' = 'md';
+
+function activeScreen(): ScreenDef {
+  return project.screens.find((s) => s.id === project.activeScreenId) || project.screens[0];
+}
+
+let selectedCompId: string = activeScreen().components[0]?.id || '';
+let selectedHatId: string = activeScreen().events[0]?.id || '';
+let targetPath = 'root';
 let runtime: RuntimeState = createRuntimeState(project);
 let testWindowOpen = false;
 let clockInterval: number | null = null;
+const clockLastTick: Record<string, number> = {};
+
+// Undo / Redo History
+const history: string[] = [JSON.stringify(project)];
+let historyIdx = 0;
+
+function commitHistory() {
+  const snap = JSON.stringify(project);
+  if (history[historyIdx] === snap) return;
+  history.splice(historyIdx + 1);
+  history.push(snap);
+  if (history.length > 40) history.shift();
+  else historyIdx++;
+  saveProject();
+}
 
 function saveProject() {
   try {
@@ -48,43 +105,79 @@ function saveProject() {
   }
 }
 
+function undo() {
+  if (historyIdx <= 0) return;
+  historyIdx--;
+  const parsed = migrateProject(JSON.parse(history[historyIdx]));
+  if (parsed) {
+    project = parsed;
+    saveProject();
+    resetRuntime();
+    renderAll();
+  }
+}
+
+function redo() {
+  if (historyIdx >= history.length - 1) return;
+  historyIdx++;
+  const parsed = migrateProject(JSON.parse(history[historyIdx]));
+  if (parsed) {
+    project = parsed;
+    saveProject();
+    resetRuntime();
+    renderAll();
+  }
+}
+
+const runtimeCallbacks: RuntimeCallbacks = {
+  onUpdate: () => {
+    refreshRunners();
+  },
+};
+
 function resetRuntime() {
   runtime = createRuntimeState(project);
-  triggerEvent(project.events, 'Screen1', 'Initialize', runtime, project.name);
+  const sc = activeScreen();
+  runtime.currentScreenId = sc.id;
+  triggerEvent(project, sc.id, 'Initialize', runtime, runtimeCallbacks);
 }
 
 function startClockLoop() {
   if (clockInterval) window.clearInterval(clockInterval);
   clockInterval = window.setInterval(() => {
+    const sc = project.screens.find((s) => s.id === runtime.currentScreenId);
+    if (!sc) return;
+    const now = Date.now();
+    const map = getScreenPropsMap(runtime, sc.id);
     let ticked = false;
-    for (const c of project.components) {
-      if (c.type === 'Clock' && runtime.components[c.id]?.timerEnabled) {
-        triggerEvent(project.events, c.id, 'Timer', runtime, project.name);
-        ticked = true;
+    for (const c of sc.components) {
+      if (c.type === 'Clock' && map[c.id]?.timerEnabled) {
+        const interval = Math.max(150, map[c.id].intervalMs || 1000);
+        const last = clockLastTick[c.id] || 0;
+        if (now - last >= interval) {
+          clockLastTick[c.id] = now;
+          triggerEvent(project, c.id, 'Timer', runtime, runtimeCallbacks);
+          ticked = true;
+        }
       }
     }
-    if (ticked) {
-      renderRunnerMount(document.getElementById('runnerMountSide'));
-      if (testWindowOpen) renderRunnerMount(document.getElementById('runnerMountModal'));
-    }
-  }, 1000);
-}
-
-function uid(prefix: string): string {
-  return `${prefix}_${Math.random().toString(36).slice(2, 7)}`;
+    if (ticked) refreshRunners();
+  }, 150);
 }
 
 function nextComponentId(type: ComponentType): string {
   const spec = COMPONENT_PALETTE.find((p) => p.type === type);
   const pfx = spec?.prefix || 'comp';
+  const sc = activeScreen();
   let i = 1;
-  while (project.components.some((c) => c.id === `${pfx}${i}`)) i += 1;
+  while (sc.components.some((c) => c.id === `${pfx}${i}`)) i += 1;
   return `${pfx}${i}`;
 }
 
 function addComponent(type: ComponentType) {
   const spec = COMPONENT_PALETTE.find((p) => p.type === type);
   if (!spec) return;
+  const sc = activeScreen();
   const id = nextComponentId(type);
   const comp: ComponentInstance = {
     id,
@@ -92,408 +185,691 @@ function addComponent(type: ComponentType) {
     visible: spec.visible,
     props: { ...spec.defaultProps },
   };
-  project.components.push(comp);
+  sc.components.push(comp);
   selectedCompId = id;
-  saveProject();
+  commitHistory();
   resetRuntime();
   renderAll();
 }
 
-function renderPhoneUI(
-  container: HTMLElement,
-  propsMap: Record<string, ComponentInstance['props']>,
-  interactive: boolean
-) {
+function renderPaletteInto(palMount: HTMLElement) {
+  palMount.innerHTML = '';
+  const search = document.createElement('input');
+  search.className = 'palette-search';
+  search.placeholder = 'Bileşen ara (36 adet)...';
+  search.value = paletteQuery;
+  search.oninput = () => {
+    paletteQuery = search.value;
+    renderPaletteItems(listWrap);
+  };
+  palMount.appendChild(search);
+
+  const listWrap = document.createElement('div');
+  palMount.appendChild(listWrap);
+  renderPaletteItems(listWrap);
+}
+
+function renderPaletteItems(container: HTMLElement) {
   container.innerHTML = '';
-  for (const comp of project.components) {
-    if (!comp.visible) continue;
-    const p = propsMap[comp.id] || comp.props;
-    if (interactive && p.isVisible === false) continue;
-
-    const wrap = document.createElement('div');
-    if (!interactive) {
-      wrap.className = `design-item-wrap ${comp.id === selectedCompId ? 'selected' : ''}`;
-      wrap.onclick = (e) => {
-        e.stopPropagation();
-        selectedCompId = comp.id;
-        renderAll();
-      };
-      const mini = document.createElement('div');
-      mini.className = 'item-mini-bar';
-      mini.innerHTML = `
-        <button type="button" class="mini-act-btn" data-up title="Yukarı">↑</button>
-        <button type="button" class="mini-act-btn" data-down title="Aşağı">↓</button>
-        <button type="button" class="mini-act-btn" data-del title="Sil">✕</button>
-      `;
-      mini.querySelector('[data-up]')?.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const idx = project.components.indexOf(comp);
-        if (idx > 0) {
-          [project.components[idx - 1], project.components[idx]] = [project.components[idx], project.components[idx - 1]];
-          saveProject();
-          renderAll();
-        }
-      });
-      mini.querySelector('[data-down]')?.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const idx = project.components.indexOf(comp);
-        if (idx < project.components.length - 1) {
-          [project.components[idx + 1], project.components[idx]] = [project.components[idx], project.components[idx + 1]];
-          saveProject();
-          renderAll();
-        }
-      });
-      mini.querySelector('[data-del]')?.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        project.components = project.components.filter((x) => x.id !== comp.id);
-        selectedCompId = project.components[0]?.id || '';
-        saveProject();
-        resetRuntime();
-        renderAll();
-      });
-      wrap.appendChild(mini);
-    }
-
-    let el: HTMLElement;
-    if (comp.type === 'Label') {
-      el = document.createElement('div');
-      el.textContent = p.text || '';
-      el.style.cssText = `font-size:${p.fontSize || 15}px;color:${p.textColor || '#0f172a'};font-weight:${p.bold ? 700 : 400};text-align:${p.align || 'left'};padding:2px 4px;`;
-    } else if (comp.type === 'Button') {
+  const q = paletteQuery.trim().toLowerCase();
+  const groups: PaletteGroup[] = [
+    'Yerleşim',
+    'Arayüz',
+    'Giriş & Seçim',
+    'Grafik, Çizim & Web',
+    'Sensör, Medya & Veri',
+  ];
+  for (const g of groups) {
+    const items = COMPONENT_PALETTE.filter(
+      (x) =>
+        x.group === g &&
+        (!q || x.labelTr.toLowerCase().includes(q) || x.labelEn.toLowerCase().includes(q) || x.type.toLowerCase().includes(q))
+    );
+    if (!items.length) continue;
+    const gt = document.createElement('div');
+    gt.className = 'palette-group-title';
+    gt.textContent = g;
+    container.appendChild(gt);
+    for (const item of items) {
       const b = document.createElement('button');
       b.type = 'button';
-      b.textContent = p.text || 'Düğme';
-      b.style.cssText = `width:100%;border:none;padding:9px 12px;background:${p.bgColor || '#0f766e'};color:${p.textColor || '#fff'};font-size:${p.fontSize || 14}px;font-weight:${p.bold ? 700 : 500};border-radius:${p.borderRadius ?? 8}px;cursor:pointer;`;
-      if (interactive) {
-        b.onclick = () => {
-          triggerEvent(project.events, comp.id, 'Click', runtime, project.name);
-          renderRunnerMount(document.getElementById('runnerMountSide'));
-          if (testWindowOpen) renderRunnerMount(document.getElementById('runnerMountModal'));
-        };
-      }
-      el = b;
-    } else if (comp.type === 'TextBox') {
-      const inp = document.createElement('input');
-      inp.type = p.numbersOnly ? 'number' : 'text';
-      inp.value = p.text || '';
-      inp.placeholder = p.placeholder || '';
-      inp.style.cssText = `width:100%;padding:7px 9px;border:1px solid #cbd5e1;border-radius:6px;font-size:${p.fontSize || 14}px;background:${p.bgColor || '#fff'};color:${p.textColor || '#0f172a'};`;
-      if (interactive) {
-        inp.oninput = () => {
-          runtime.components[comp.id].text = inp.value;
-        };
-      } else {
-        inp.readOnly = true;
-      }
-      el = inp;
-    } else if (comp.type === 'CheckBox' || comp.type === 'Switch') {
-      const lbl = document.createElement('label');
-      lbl.style.cssText = `display:flex;align-items:center;gap:7px;font-size:${p.fontSize || 14}px;color:${p.textColor || '#0f172a'};cursor:pointer;padding:3px 2px;`;
-      const chk = document.createElement('input');
-      chk.type = 'checkbox';
-      chk.checked = Boolean(p.checked);
-      if (interactive) {
-        chk.onchange = () => {
-          runtime.components[comp.id].checked = chk.checked;
-          triggerEvent(project.events, comp.id, 'Changed', runtime, project.name);
-          renderRunnerMount(document.getElementById('runnerMountSide'));
-          if (testWindowOpen) renderRunnerMount(document.getElementById('runnerMountModal'));
-        };
-      }
-      lbl.appendChild(chk);
-      const sp = document.createElement('span');
-      sp.textContent = (comp.type === 'Switch' ? '🔀 ' : '') + (p.text || '');
-      lbl.appendChild(sp);
-      el = lbl;
-    } else if (comp.type === 'Slider') {
-      const rng = document.createElement('input');
-      rng.type = 'range';
-      rng.min = String(p.min ?? 0);
-      rng.max = String(p.max ?? 100);
-      rng.value = String(p.value ?? 50);
-      rng.style.width = '100%';
-      if (interactive) {
-        rng.oninput = () => {
-          runtime.components[comp.id].value = Number(rng.value);
-          triggerEvent(project.events, comp.id, 'Changed', runtime, project.name);
-          renderRunnerMount(document.getElementById('runnerMountSide'));
-        };
-      }
-      el = rng;
-    } else if (comp.type === 'ProgressBar') {
-      const bar = document.createElement('div');
-      bar.style.cssText = 'height:12px;background:#e2e8f0;border-radius:99px;overflow:hidden;';
-      const max = p.max || 100;
-      const pct = Math.min(100, Math.max(0, Math.round(((p.value ?? 40) / max) * 100)));
-      bar.innerHTML = `<div style="height:100%;width:${pct}%;background:${p.bgColor || '#0f766e'};transition:width 0.2s;"></div>`;
-      el = bar;
-    } else if (comp.type === 'Spinner') {
-      const sel = document.createElement('select');
-      sel.style.cssText = `width:100%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;font-size:${p.fontSize || 14}px;background:#fff;color:#0f172a;`;
-      const opts = (p.items || '').split(',').map((s) => s.trim()).filter(Boolean);
-      for (const o of opts) {
-        const op = document.createElement('option');
-        op.value = o;
-        op.textContent = o;
-        if (o === p.text) op.selected = true;
-        sel.appendChild(op);
-      }
-      if (interactive) {
-        sel.onchange = () => {
-          runtime.components[comp.id].text = sel.value;
-          triggerEvent(project.events, comp.id, 'AfterSelecting', runtime, project.name);
-          renderRunnerMount(document.getElementById('runnerMountSide'));
-        };
-      }
-      el = sel;
-    } else if (comp.type === 'ListView') {
-      const lv = document.createElement('div');
-      lv.style.cssText = `display:flex;flex-direction:column;gap:4px;background:${p.bgColor || '#f8fafc'};padding:6px;border-radius:8px;border:1px solid #cbd5e1;max-height:150px;overflow-y:auto;`;
-      const items = (p.items || '').split(',').map((s) => s.trim()).filter(Boolean);
-      if (!items.length) {
-        lv.innerHTML = '<div style="font-size:0.75rem;color:#64748b;text-align:center;">Liste boş</div>';
-      } else {
-        for (const it of items) {
-          const row = document.createElement('div');
-          row.textContent = it;
-          row.style.cssText = `background:#fff;border:1px solid #e2e8f0;padding:5px 8px;border-radius:5px;font-size:${p.fontSize || 13}px;color:${p.textColor || '#0f172a'};`;
-          lv.appendChild(row);
-        }
-      }
-      el = lv;
-    } else if (comp.type === 'Image') {
-      const img = document.createElement('img');
-      img.src = p.imageUrl || '/logo.svg';
-      img.alt = comp.id;
-      img.style.cssText = `width:84px;height:84px;object-fit:contain;display:block;margin:0 auto;border-radius:${p.borderRadius ?? 10}px;`;
-      el = img;
-    } else {
-      const hr = document.createElement('hr');
-      hr.style.cssText = `border:none;border-top:2px solid ${p.bgColor || '#cbd5e1'};margin:4px 0;`;
-      el = hr;
+      b.className = 'palette-btn';
+      b.innerHTML = `<span>${item.icon}</span><span>${item.labelTr}</span><span class="palette-en">${item.labelEn}</span>`;
+      b.onclick = () => addComponent(item.type);
+      container.appendChild(b);
     }
+  }
+}
 
-    wrap.appendChild(el);
-    container.appendChild(wrap);
+function renderComponentTree(mount: HTMLElement) {
+  const sc = activeScreen();
+  mount.innerHTML = `<div class="palette-group-title">${esc(sc.id)} Hiyerarşisi</div>`;
+
+  const renderNode = (comp: ComponentInstance, depth: number) => {
+    const row = document.createElement('div');
+    row.className = `comp-tree-item ${comp.id === selectedCompId ? 'selected' : ''}`;
+    row.style.paddingLeft = `${8 + depth * 14}px`;
+    const spec = COMPONENT_PALETTE.find((x) => x.type === comp.type);
+    row.innerHTML = `<span>${spec?.icon || '•'}</span><strong>${esc(comp.id)}</strong><span class="palette-en">${comp.type}</span>`;
+    row.onclick = () => {
+      selectedCompId = comp.id;
+      renderAll();
+    };
+    mount.appendChild(row);
+    for (const ch of sc.components.filter((x) => x.parentId === comp.id)) {
+      renderNode(ch, depth + 1);
+    }
+  };
+
+  for (const root of sc.components.filter((c) => !c.parentId || !sc.components.some((p) => p.id === c.parentId))) {
+    renderNode(root, 0);
+  }
+}
+
+function refreshDesignerStage() {
+  const sc = activeScreen();
+  const itemsMount = document.getElementById('designItemsMount');
+  const stageScreen = document.getElementById('designScreenBox');
+  const stageBar = document.getElementById('designPhoneBar');
+  if (stageScreen) stageScreen.style.background = sc.bgColor;
+  if (stageBar) {
+    stageBar.style.background = sc.accentColor;
+    const titleSpan = stageBar.querySelector('[data-scr-title]');
+    if (titleSpan) titleSpan.textContent = sc.title;
+  }
+  if (itemsMount) {
+    const previewMap: Record<string, ComponentInstance['props']> = {};
+    sc.components.forEach((c) => { previewMap[c.id] = c.props; });
+    renderPhoneScreen(itemsMount, {
+      project,
+      screen: sc,
+      propsMap: previewMap,
+      interactive: false,
+      selectedCompId,
+      onSelectComp: (id) => { selectedCompId = id; renderAll(); },
+      onMoveComp: (id, dir) => {
+        const idx = sc.components.findIndex((c) => c.id === id);
+        const nxt = idx + dir;
+        if (idx >= 0 && nxt >= 0 && nxt < sc.components.length) {
+          [sc.components[idx], sc.components[nxt]] = [sc.components[nxt], sc.components[idx]];
+          commitHistory();
+          renderAll();
+        }
+      },
+      onDuplicateComp: (id) => {
+        const orig = sc.components.find((c) => c.id === id);
+        if (!orig) return;
+        const copyId = nextComponentId(orig.type);
+        sc.components.push({ ...structuredClone(orig), id: copyId });
+        selectedCompId = copyId;
+        commitHistory();
+        resetRuntime();
+        renderAll();
+      },
+      onDeleteComp: (id) => {
+        sc.components = sc.components
+          .filter((c) => c.id !== id)
+          .map((c) => (c.parentId === id ? { ...c, parentId: undefined } : c));
+        selectedCompId = sc.components[0]?.id || '';
+        commitHistory();
+        resetRuntime();
+        renderAll();
+      },
+      onReorderDrag: (dragId, targetId) => {
+        const fromIdx = sc.components.findIndex((c) => c.id === dragId);
+        const toIdx = sc.components.findIndex((c) => c.id === targetId);
+        if (fromIdx < 0 || toIdx < 0) return;
+        const [moved] = sc.components.splice(fromIdx, 1);
+        sc.components.splice(toIdx, 0, moved);
+        commitHistory();
+        renderAll();
+      },
+    });
+  }
+
+  const nvMount = document.getElementById('nvMount');
+  if (nvMount) {
+    const nvs = sc.components.filter((c) => !c.visible);
+    if (!nvs.length) {
+      nvMount.innerHTML = '<span style="font-size:0.74rem;color:var(--text-muted);">Henüz görünmeyen bileşen yok.</span>';
+    } else {
+      nvMount.innerHTML = '';
+      nvs.forEach((nv) => {
+        const spec = COMPONENT_PALETTE.find((x) => x.type === nv.type);
+        const ch = document.createElement('span');
+        ch.className = `nv-chip ${nv.id === selectedCompId ? 'selected' : ''}`;
+        ch.textContent = `${spec?.icon || '⚙️'} ${nv.id}`;
+        ch.onclick = () => { selectedCompId = nv.id; renderAll(); };
+        nvMount.appendChild(ch);
+      });
+    }
   }
 }
 
 function renderRunnerMount(mount: HTMLElement | null) {
   if (!mount) return;
+  const runScreen = project.screens.find((s) => s.id === runtime.currentScreenId) || activeScreen();
+  const widthPx = deviceSize === 'sm' ? '290px' : deviceSize === 'lg' ? '380px' : '330px';
+
+  let sensorSheetHtml = '';
+  if (runtime.pendingSensor) {
+    const ps = runtime.pendingSensor;
+    if (ps.kind === 'qr') {
+      sensorSheetHtml = `
+        <div class="sensor-overlay">
+          <div style="font-weight:700;margin-bottom:6px;">📷 QR / Barkod Okuyucu (${esc(ps.targetId)})</div>
+          <input id="simQrInput" class="prop-input" value="Atölye-B-104 (3D Yazıcı)" />
+          <div style="display:flex;gap:4px;margin-top:6px;flex-wrap:wrap;">
+            <button type="button" class="hdr-btn" style="color:var(--text-main);" data-qr-preset="Atölye-A-101">A-101</button>
+            <button type="button" class="hdr-btn" style="color:var(--text-main);" data-qr-preset="Robotik-Kit-04">Robotik-04</button>
+            <button type="button" class="hdr-btn primary" id="simQrConfirm">✓ Okut</button>
+            <button type="button" class="hdr-btn" style="color:var(--text-main);" id="simSensorCancel">İptal</button>
+          </div>
+        </div>`;
+    } else if (ps.kind === 'speech') {
+      sensorSheetHtml = `
+        <div class="sensor-overlay">
+          <div style="font-weight:700;margin-bottom:6px;">🎤 Ses Tanıma (${esc(ps.targetId)})</div>
+          <input id="simSpeechInput" class="prop-input" value="Yarın C# sınavı için tekrar yap" />
+          <div style="display:flex;gap:4px;margin-top:6px;flex-wrap:wrap;">
+            <button type="button" class="hdr-btn amber" id="simMicReal">🎙️ Mikrofonu Dinle</button>
+            <button type="button" class="hdr-btn primary" id="simSpeechConfirm">✓ Gönder</button>
+            <button type="button" class="hdr-btn" style="color:var(--text-main);" id="simSensorCancel">İptal</button>
+          </div>
+        </div>`;
+    } else if (ps.kind === 'camera') {
+      sensorSheetHtml = `
+        <div class="sensor-overlay">
+          <div style="font-weight:700;margin-bottom:6px;">📸 Kamera (${esc(ps.targetId)})</div>
+          <input id="simCamFile" type="file" accept="image/*" class="prop-input" />
+          <div style="display:flex;gap:4px;margin-top:6px;">
+            <button type="button" class="hdr-btn primary" id="simCamSample">🖼 Örnek Fotoğraf Kullan</button>
+            <button type="button" class="hdr-btn" style="color:var(--text-main);" id="simSensorCancel">İptal</button>
+          </div>
+        </div>`;
+    } else if (ps.kind === 'location') {
+      sensorSheetHtml = `
+        <div class="sensor-overlay">
+          <div style="font-weight:700;margin-bottom:6px;">📍 Konum / GPS (${esc(ps.targetId)})</div>
+          <div style="display:flex;gap:4px;">
+            <input id="simLat" type="number" step="0.001" class="prop-input" value="39.9255" />
+            <input id="simLng" type="number" step="0.001" class="prop-input" value="32.8663" />
+          </div>
+          <div style="display:flex;gap:4px;margin-top:6px;">
+            <button type="button" class="hdr-btn amber" id="simGpsReal">🛰 Tarayıcı GPS</button>
+            <button type="button" class="hdr-btn primary" id="simLocConfirm">✓ Uygula</button>
+            <button type="button" class="hdr-btn" style="color:var(--text-main);" id="simSensorCancel">İptal</button>
+          </div>
+        </div>`;
+    }
+  }
+
+  let debugContentHtml = '';
+  if (debugTab === 'console') {
+    debugContentHtml = runtime.logs
+      .slice(0, 18)
+      .map((l) => `<div class="log-row log-${l.level}"><span>[${l.time}]</span> ${esc(l.text)}</div>`)
+      .join('');
+  } else if (debugTab === 'vars') {
+    const entries = Object.entries(runtime.variables);
+    debugContentHtml = entries.length
+      ? entries.map(([k, v]) => `<div class="dbg-kv"><strong>${esc(k)}</strong><span>${esc(v)}</span></div>`).join('')
+      : '<div style="opacity:0.7;">Global değişken tanımlanmadı.</div>';
+  } else {
+    const tdbs = getTinyDbEntries(project.name);
+    debugContentHtml = tdbs.length
+      ? tdbs
+          .map(
+            (e) => `<div class="dbg-kv"><strong>${esc(e.tag)}</strong><span>${esc(e.value)}</span><button type="button" data-del-tdb="${esc(e.key)}" class="mini-tdb-del">✕</button></div>`
+          )
+          .join('')
+      : '<div style="opacity:0.7;">Bu proje için TinyDB kaydı yok.</div>';
+  }
+
   mount.innerHTML = `
-    <div class="runner-phone">
-      <div class="runner-screen" style="background:${project.bgColor};">
-        <div class="phone-appbar" style="background:${project.accentColor};">
-          <span>${project.screenTitle}</span>
-          <span style="font-size:0.7rem;opacity:0.88;">Test in Web</span>
+    <div class="runner-phone ${runtime.shaking ? 'phone-shake' : ''}" style="max-width:${widthPx};">
+      <div class="runner-screen" style="background:${runScreen.bgColor};position:relative;">
+        <div class="phone-appbar" style="background:${runScreen.accentColor};">
+          <span>${esc(runScreen.title)}</span>
+          <span style="font-size:0.68rem;opacity:0.88;">${esc(runScreen.id)}</span>
         </div>
         <div class="design-items" data-live-items></div>
-        ${runtime.toast ? `<div style="margin:6px 10px;background:#0f172a;color:#fef08a;padding:7px 10px;border-radius:8px;font-size:0.76rem;display:flex;justify-content:space-between;"><span>🔔 ${runtime.toast}</span><button type="button" data-clr-toast style="background:none;border:none;color:#fff;cursor:pointer;">✕</button></div>` : ''}
+        ${runtime.toast ? `<div class="phone-toast"><span>🔔 ${esc(runtime.toast)}</span><button type="button" data-clr-toast>✕</button></div>` : ''}
+        ${runtime.dialog ? `<div class="phone-dialog"><div><strong>${esc(runtime.dialog.title)}</strong><p>${esc(runtime.dialog.message)}</p><button type="button" data-clr-dlg class="hdr-btn primary">Tamam</button></div></div>` : ''}
+        ${sensorSheetHtml}
       </div>
     </div>
-    <div class="runner-logs">
-      ${runtime.logs.slice(0, 6).map((l) => `<div>${l}</div>`).join('')}
+
+    <div class="sensor-bar">
+      <button type="button" class="sensor-btn" data-sim="shake" title="İvmeölçer Shaking tetikle">📳 Salla</button>
+      <button type="button" class="sensor-btn" data-sim="qr" title="QR Kod simüle et">📷 QR</button>
+      <button type="button" class="sensor-btn" data-sim="speech" title="Ses komutu simüle et">🎤 Ses</button>
+      <button type="button" class="sensor-btn" data-sim="loc" title="GPS konumu simüle et">📍 GPS</button>
+    </div>
+
+    <div class="debugger-box">
+      <div class="debugger-tabs">
+        <button type="button" class="dbg-tab ${debugTab === 'console' ? 'active' : ''}" data-dbg="console">📜 Konsol (${runtime.logs.length})</button>
+        <button type="button" class="dbg-tab ${debugTab === 'vars' ? 'active' : ''}" data-dbg="vars">📦 Değişkenler</button>
+        <button type="button" class="dbg-tab ${debugTab === 'tinydb' ? 'active' : ''}" data-dbg="tinydb">💾 TinyDB</button>
+      </div>
+      <div class="debugger-panel">${debugContentHtml}</div>
     </div>
   `;
+
   const itemsEl = mount.querySelector('[data-live-items]') as HTMLElement | null;
-  if (itemsEl) renderPhoneUI(itemsEl, runtime.components, true);
-  mount.querySelector('[data-clr-toast]')?.addEventListener('click', () => {
-    runtime.toast = null;
-    renderRunnerMount(mount);
+  if (itemsEl) {
+    renderPhoneScreen(itemsEl, {
+      project,
+      screen: runScreen,
+      propsMap: getScreenPropsMap(runtime, runScreen.id),
+      interactive: true,
+      runtime,
+      callbacks: runtimeCallbacks,
+      onStateChange: () => refreshRunners(),
+    });
+  }
+
+  mount.querySelector('[data-clr-toast]')?.addEventListener('click', () => { runtime.toast = null; refreshRunners(); });
+  mount.querySelector('[data-clr-dlg]')?.addEventListener('click', () => { runtime.dialog = null; refreshRunners(); });
+
+  mount.querySelectorAll('[data-dbg]').forEach((b) => {
+    b.addEventListener('click', () => {
+      debugTab = b.getAttribute('data-dbg') as typeof debugTab;
+      refreshRunners();
+    });
+  });
+
+  mount.querySelectorAll('[data-del-tdb]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const key = b.getAttribute('data-del-tdb');
+      if (key) localStorage.removeItem(key);
+      refreshRunners();
+    });
+  });
+
+  // Sensor Bar bindings
+  mount.querySelector('[data-sim="shake"]')?.addEventListener('click', () => {
+    runtime.shaking = true;
+    const acc = runScreen.components.find((c) => c.type === 'Accelerometer');
+    if (acc) triggerEvent(project, acc.id, 'Shaking', runtime, runtimeCallbacks);
+    else pushLog(runtime, 'info', '📳 Cihaz sallandı (Accelerometer bileşeni ekle).');
+    refreshRunners();
+    window.setTimeout(() => { runtime.shaking = false; refreshRunners(); }, 450);
+  });
+  mount.querySelector('[data-sim="qr"]')?.addEventListener('click', () => {
+    const qr = runScreen.components.find((c) => c.type === 'BarcodeScanner');
+    runtime.pendingSensor = { kind: 'qr', targetId: qr?.id || 'qr1' };
+    refreshRunners();
+  });
+  mount.querySelector('[data-sim="speech"]')?.addEventListener('click', () => {
+    const sp = runScreen.components.find((c) => c.type === 'SpeechRecognizer');
+    runtime.pendingSensor = { kind: 'speech', targetId: sp?.id || 'spr1' };
+    refreshRunners();
+  });
+  mount.querySelector('[data-sim="loc"]')?.addEventListener('click', () => {
+    const loc = runScreen.components.find((c) => c.type === 'LocationSensor');
+    runtime.pendingSensor = { kind: 'location', targetId: loc?.id || 'loc1' };
+    refreshRunners();
+  });
+
+  // Pending Sensor Sheet bindings
+  mount.querySelector('#simSensorCancel')?.addEventListener('click', () => {
+    runtime.pendingSensor = null;
+    refreshRunners();
+  });
+  mount.querySelectorAll('[data-qr-preset]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const inp = mount.querySelector('#simQrInput') as HTMLInputElement | null;
+      if (inp) inp.value = b.getAttribute('data-qr-preset') || '';
+    });
+  });
+  mount.querySelector('#simQrConfirm')?.addEventListener('click', () => {
+    const val = (mount.querySelector('#simQrInput') as HTMLInputElement)?.value || '';
+    const tid = runtime.pendingSensor?.targetId || 'qr1';
+    runtime.pendingSensor = null;
+    triggerEvent(project, tid, 'AfterScan', runtime, runtimeCallbacks, { scanResult: val });
+    refreshRunners();
+  });
+  mount.querySelector('#simSpeechConfirm')?.addEventListener('click', () => {
+    const val = (mount.querySelector('#simSpeechInput') as HTMLInputElement)?.value || '';
+    const tid = runtime.pendingSensor?.targetId || 'spr1';
+    runtime.pendingSensor = null;
+    triggerEvent(project, tid, 'AfterGettingText', runtime, runtimeCallbacks, { spokenText: val });
+    refreshRunners();
+  });
+  mount.querySelector('#simMicReal')?.addEventListener('click', () => {
+    interface SpeechRecInstance { lang: string; onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; start: () => void }
+    const win = window as unknown as { SpeechRecognition?: new () => SpeechRecInstance; webkitSpeechRecognition?: new () => SpeechRecInstance };
+    const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SR) {
+      pushLog(runtime, 'warn', 'Bu tarayıcı Web Speech API desteklemiyor, metin kutusunu kullan.');
+      refreshRunners();
+      return;
+    }
+    const rec = new SR();
+    rec.lang = 'tr-TR';
+    rec.onresult = (ev) => {
+      const transcript = ev.results[0]?.[0]?.transcript || '';
+      const tid = runtime.pendingSensor?.targetId || 'spr1';
+      runtime.pendingSensor = null;
+      triggerEvent(project, tid, 'AfterGettingText', runtime, runtimeCallbacks, { spokenText: transcript });
+      refreshRunners();
+    };
+    rec.start();
+  });
+  mount.querySelector('#simCamSample')?.addEventListener('click', () => {
+    const tid = runtime.pendingSensor?.targetId || 'cam1';
+    runtime.pendingSensor = null;
+    triggerEvent(project, tid, 'AfterPicture', runtime, runtimeCallbacks, { imageData: '/logo.svg' });
+    refreshRunners();
+  });
+  mount.querySelector('#simCamFile')?.addEventListener('change', (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const tid = runtime.pendingSensor?.targetId || 'cam1';
+      runtime.pendingSensor = null;
+      triggerEvent(project, tid, 'AfterPicture', runtime, runtimeCallbacks, { imageData: String(reader.result || '') });
+      refreshRunners();
+    };
+    reader.readAsDataURL(file);
+  });
+  mount.querySelector('#simLocConfirm')?.addEventListener('click', () => {
+    const lat = (mount.querySelector('#simLat') as HTMLInputElement)?.value || '39.9255';
+    const lng = (mount.querySelector('#simLng') as HTMLInputElement)?.value || '32.8663';
+    const tid = runtime.pendingSensor?.targetId || 'loc1';
+    runtime.pendingSensor = null;
+    triggerEvent(project, tid, 'LocationChanged', runtime, runtimeCallbacks, { latitude: lat, longitude: lng });
+    refreshRunners();
+  });
+  mount.querySelector('#simGpsReal')?.addEventListener('click', () => {
+    if (!navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition((pos) => {
+      const tid = runtime.pendingSensor?.targetId || 'loc1';
+      runtime.pendingSensor = null;
+      triggerEvent(project, tid, 'LocationChanged', runtime, runtimeCallbacks, {
+        latitude: pos.coords.latitude.toFixed(5),
+        longitude: pos.coords.longitude.toFixed(5),
+      });
+      refreshRunners();
+    });
   });
 }
 
-function renderStmtBlock(st: StatementBlock, eventBlock: EventHatBlock, parentArr: StatementBlock[], idx: number): HTMLElement {
-  const div = document.createElement('div');
-  const cls =
-    st.type === 'ifBlock'
-      ? 'stmt-ctrl'
-      : st.type === 'setVar' || st.type === 'changeVar'
-      ? 'stmt-var'
-      : st.type === 'listAdd' || st.type === 'listClear'
-      ? 'stmt-list'
-      : st.type === 'callNotifier' || st.type === 'callTTS' || st.type === 'tinyDbStore'
-      ? 'stmt-method'
-      : 'stmt-prop';
-  div.className = `stmt-block ${cls}`;
-
-  const compOpts = project.components.map((c) => `<option value="${c.id}">${c.id}</option>`).join('');
-
-  if (st.type === 'setProperty') {
-    div.innerHTML = `
-      <span>set</span>
-      <select class="blk-inline-sel" data-t>${compOpts}</select>
-      <span>.</span>
-      <select class="blk-inline-sel" data-p>
-        <option value="text">Text</option>
-        <option value="bgColor">BackColor</option>
-        <option value="textColor">TextColor</option>
-        <option value="value">Value</option>
-        <option value="isVisible">Visible</option>
-        <option value="timerEnabled">TimerEnabled</option>
-      </select>
-      <span>to</span>
-      <span style="background:rgba(0,0,0,0.22);padding:2px 6px;border-radius:4px;">${exprToReadable(st.expr)}</span>
-    `;
-    const tSel = div.querySelector('[data-t]') as HTMLSelectElement;
-    const pSel = div.querySelector('[data-p]') as HTMLSelectElement;
-    tSel.value = st.targetId;
-    pSel.value = st.prop;
-    tSel.onchange = () => { st.targetId = tSel.value; saveProject(); renderAll(); };
-    pSel.onchange = () => { st.prop = pSel.value as typeof st.prop; saveProject(); renderAll(); };
-    if (st.expr.kind === 'literal') {
-      const inp = document.createElement('input');
-      inp.className = 'blk-inline-inp';
-      inp.value = st.expr.value;
-      inp.onchange = () => { (st.expr as { kind: 'literal'; value: string }).value = inp.value; saveProject(); };
-      div.appendChild(inp);
-    }
-  } else if (st.type === 'callNotifier' || st.type === 'callTTS') {
-    const label = st.type === 'callTTS' ? 'call TextToSpeech.Speak' : 'call Notifier.ShowAlert';
-    div.innerHTML = `<span>${label}</span>`;
-    if (st.expr.kind === 'literal') {
-      const inp = document.createElement('input');
-      inp.className = 'blk-inline-inp';
-      inp.style.minWidth = '160px';
-      inp.value = st.expr.value;
-      inp.onchange = () => { (st.expr as { kind: 'literal'; value: string }).value = inp.value; saveProject(); };
-      div.appendChild(inp);
-    } else {
-      const sp = document.createElement('span');
-      sp.textContent = exprToReadable(st.expr);
-      div.appendChild(sp);
-    }
-  } else if (st.type === 'setVar') {
-    div.innerHTML = `<span>set global <strong>${st.name}</strong> to</span><span>${exprToReadable(st.expr)}</span>`;
-  } else if (st.type === 'changeVar') {
-    div.innerHTML = `<span>change global <strong>${st.name}</strong> by</span>`;
-    const inp = document.createElement('input');
-    inp.type = 'number';
-    inp.className = 'blk-inline-inp';
-    inp.style.width = '56px';
-    inp.value = String(st.delta);
-    inp.onchange = () => { st.delta = Number(inp.value) || 0; saveProject(); };
-    div.appendChild(inp);
-  } else if (st.type === 'tinyDbStore') {
-    div.innerHTML = `<span>call TinyDB.StoreValue tag:</span>`;
-    const inp = document.createElement('input');
-    inp.className = 'blk-inline-inp';
-    inp.style.width = '80px';
-    inp.value = st.tag;
-    inp.onchange = () => { st.tag = inp.value; saveProject(); };
-    div.appendChild(inp);
-    const sp = document.createElement('span');
-    sp.textContent = `val: ${exprToReadable(st.expr)}`;
-    div.appendChild(sp);
-  } else if (st.type === 'listAdd' || st.type === 'listClear') {
-    div.innerHTML = `<span>${st.type === 'listAdd' ? 'ListView.Add' : 'ListView.Clear'} (${st.targetId})</span>`;
-  } else if (st.type === 'ifBlock') {
-    div.style.flexDirection = 'column';
-    div.style.alignItems = 'stretch';
-    div.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span>if <strong>${exprToReadable(st.condition)}</strong> then</span>
-      </div>
-      <div style="margin-left:12px;padding-left:8px;border-left:2px solid rgba(255,255,255,0.4);display:flex;flex-direction:column;gap:4px;" data-then></div>
-      <div style="font-size:0.72rem;opacity:0.9;">else</div>
-      <div style="margin-left:12px;padding-left:8px;border-left:2px solid rgba(255,255,255,0.4);display:flex;flex-direction:column;gap:4px;" data-else></div>
-    `;
-    const tBox = div.querySelector('[data-then]') as HTMLElement;
-    const eBox = div.querySelector('[data-else]') as HTMLElement;
-    st.thenBody.forEach((c, ci) => tBox.appendChild(renderStmtBlock(c, eventBlock, st.thenBody, ci)));
-    st.elseBody.forEach((c, ci) => eBox.appendChild(renderStmtBlock(c, eventBlock, st.elseBody, ci)));
-  }
-
-  const delBtn = document.createElement('button');
-  delBtn.type = 'button';
-  delBtn.textContent = '✕';
-  delBtn.title = 'Bloğu sil';
-  delBtn.style.cssText = 'margin-left:auto;background:rgba(0,0,0,0.28);border:none;color:#fff;border-radius:4px;padding:1px 6px;cursor:pointer;font-size:0.7rem;';
-  delBtn.onclick = () => {
-    parentArr.splice(idx, 1);
-    saveProject();
-    resetRuntime();
-    renderAll();
-  };
-  div.appendChild(delBtn);
-  return div;
+function refreshRunners() {
+  renderRunnerMount(document.getElementById('runnerMountSide'));
+  if (testWindowOpen) renderRunnerMount(document.getElementById('runnerMountModal'));
 }
 
-function addBlockToSelectedEvent(st: StatementBlock) {
-  let ev = project.events.find((e) => e.id === selectedEventId) || project.events[0];
-  if (!ev) {
-    const firstBtn = project.components.find((c) => c.type === 'Button') || project.components[0];
-    ev = {
-      id: uid('ev'),
-      targetId: firstBtn ? firstBtn.id : 'Screen1',
-      event: firstBtn ? 'Click' : 'Initialize',
-      body: [],
-    };
-    project.events.push(ev);
-    selectedEventId = ev.id;
-  }
-  ev.body.push(st);
-  saveProject();
+function refreshDesignerAndRunner() {
+  refreshDesignerStage();
   resetRuntime();
-  renderAll();
+  refreshRunners();
+}
+
+function renderPropertiesPane(propsMount: HTMLElement) {
+  const sc = activeScreen();
+  const selectedComp = sc.components.find((c) => c.id === selectedCompId);
+
+  const containerOpts = sc.components
+    .filter((c) => isContainerType(c.type) && c.id !== selectedComp?.id)
+    .map((c) => `<option value="${esc(c.id)}" ${selectedComp?.parentId === c.id ? 'selected' : ''}>${esc(c.id)} (${c.type})</option>`)
+    .join('');
+
+  let html = `
+    <div style="padding-bottom:0.65rem;margin-bottom:0.65rem;border-bottom:1px solid var(--border-light);">
+      <div class="prop-field"><label>Ekran Başlığı (${esc(sc.id)}.Title)</label><input id="propScreenTitle" class="prop-input" value="${esc(sc.title)}" /></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+        <div class="prop-field"><label>Üst Bar Rengi</label><input id="propAccent" type="color" class="prop-input" style="height:30px;padding:2px;" value="${esc(sc.accentColor)}" /></div>
+        <div class="prop-field"><label>Ekran Arka Planı</label><input id="propScrBg" type="color" class="prop-input" style="height:30px;padding:2px;" value="${esc(sc.bgColor)}" /></div>
+      </div>
+    </div>
+  `;
+
+  if (selectedComp) {
+    const p = selectedComp.props;
+    const t = selectedComp.type;
+    html += `<div style="font-weight:800;font-size:0.84rem;margin-bottom:0.5rem;color:var(--brand);">Seçili: ${esc(selectedComp.id)} (${t})</div>`;
+    html += `<div class="prop-field"><label>Bileşen Adı (ID)</label><input id="propId" class="prop-input" value="${esc(selectedComp.id)}" /></div>`;
+
+    if (selectedComp.visible) {
+      html += `<div class="prop-field"><label>Kapsayıcı Yerleşim (Parent)</label><select id="propParent" class="prop-input"><option value="">Ekran Kökü</option>${containerOpts}</select></div>`;
+    }
+
+    if (['Label', 'Button', 'FAB', 'Badge', 'TextBox', 'CheckBox', 'Switch', 'DatePicker', 'TimePicker', 'Map'].includes(t)) {
+      html += `<div class="prop-field"><label>Yazı / Başlık (Text)</label><input id="propText" class="prop-input" value="${esc(p.text ?? '')}" /></div>`;
+    }
+    if (t === 'TextBox') {
+      html += `<div class="prop-field"><label>İpucu (Placeholder)</label><input id="propPh" class="prop-input" value="${esc(p.placeholder ?? '')}" /></div>`;
+      html += `<div style="display:flex;gap:8px;font-size:0.76rem;margin-bottom:0.6rem;">
+        <label><input id="propNumOnly" type="checkbox" ${p.numbersOnly ? 'checked' : ''}/> Sadece Sayı</label>
+        <label><input id="propPwd" type="checkbox" ${p.passwordMode ? 'checked' : ''}/> Şifre</label>
+        <label><input id="propMulti" type="checkbox" ${p.multiline ? 'checked' : ''}/> Çok Satır</label>
+      </div>`;
+    }
+    if (t === 'ListView' || t === 'Spinner') {
+      html += `<div class="prop-field"><label>Liste Öğeleri (virgülle ayır)</label><input id="propItems" class="prop-input" value="${esc(p.items ?? '')}" /></div>`;
+    }
+    if (t === 'Chart') {
+      html += `<div class="prop-field"><label>Grafik Tipi</label><select id="propChtType" class="prop-input"><option value="bar" ${p.chartType === 'bar' ? 'selected' : ''}>Sütun (Bar)</option><option value="line" ${p.chartType === 'line' ? 'selected' : ''}>Çizgi (Line)</option><option value="pie" ${p.chartType === 'pie' ? 'selected' : ''}>Pasta (Pie)</option></select></div>`;
+      html += `<div class="prop-field"><label>Etiketler (virgülle)</label><input id="propChtLabels" class="prop-input" value="${esc(p.chartLabels ?? '')}" /></div>`;
+      html += `<div class="prop-field"><label>Değerler (virgülle)</label><input id="propChtValues" class="prop-input" value="${esc(p.chartValues ?? '')}" /></div>`;
+    }
+    if (t === 'Image') {
+      html += `<div class="prop-field"><label>Görsel URL veya Yükle</label><input id="propImgUrl" class="prop-input" value="${esc(p.imageUrl ?? '')}" /><input id="propImgFile" type="file" accept="image/*" style="margin-top:4px;font-size:0.74rem;" /></div>`;
+    }
+    if (t === 'Web' || t === 'WebViewer') {
+      html += `<div class="prop-field"><label>Web / API URL</label><input id="propUrl" class="prop-input" value="${esc(p.url ?? '')}" /></div>`;
+    }
+    if (t === 'Map') {
+      html += `<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+        <div class="prop-field"><label>Enlem (Lat)</label><input id="propLat" type="number" step="0.001" class="prop-input" value="${p.lat ?? 39.9255}" /></div>
+        <div class="prop-field"><label>Boylam (Lng)</label><input id="propLng" type="number" step="0.001" class="prop-input" value="${p.lng ?? 32.8663}" /></div>
+      </div>`;
+    }
+    if (t === 'Slider' || t === 'ProgressBar' || t === 'RatingBar') {
+      html += `<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+        <div class="prop-field"><label>Değer (Value)</label><input id="propVal" type="number" class="prop-input" value="${p.value ?? 50}" /></div>
+        <div class="prop-field"><label>Maksimum</label><input id="propMax" type="number" class="prop-input" value="${p.max ?? 100}" /></div>
+      </div>`;
+    }
+    if (t === 'Clock') {
+      html += `<div class="prop-field"><label>Aralık (ms)</label><input id="propInterval" type="number" class="prop-input" value="${p.intervalMs ?? 1000}" /></div>`;
+      html += `<div class="prop-field"><label><input id="propTmrEn" type="checkbox" ${p.timerEnabled ? 'checked' : ''}/> Otomatik Başlat</label></div>`;
+    }
+    if (['Button', 'FAB', 'Badge', 'Label'].includes(t)) {
+      html += `<div class="prop-field"><label>Yazı Boyutu (px)</label><input id="propFs" type="number" class="prop-input" value="${p.fontSize ?? 14}" /></div>`;
+      html += `<div class="prop-field"><label>Yazı Rengi</label><input id="propTc" type="color" class="prop-input" style="height:30px;padding:2px;" value="${p.textColor || '#09090b'}" /></div>`;
+    }
+    if (['Button', 'FAB', 'Badge', 'Card', 'Row', 'ProgressBar', 'Chart', 'Canvas'].includes(t)) {
+      html += `<div class="prop-field"><label>Arka Plan / Dolgu Rengi</label><input id="propBg" type="color" class="prop-input" style="height:30px;padding:2px;" value="${p.bgColor && p.bgColor !== 'transparent' ? p.bgColor : '#fd3a25'}" /></div>`;
+    }
+    if (t === 'Canvas') {
+      html += `<div class="prop-field"><label>Fırça Rengi</label><input id="propStroke" type="color" class="prop-input" style="height:30px;padding:2px;" value="${p.strokeColor || '#fd3a25'}" /></div>`;
+    }
+  }
+
+  propsMount.innerHTML = html;
+
+  const bindInput = (id: string, fn: (el: HTMLInputElement) => void, structural = false) => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (!el) return;
+    el.addEventListener('input', () => {
+      fn(el);
+      saveProject();
+      if (structural) renderAll();
+      else refreshDesignerAndRunner();
+    });
+    el.addEventListener('change', () => commitHistory());
+  };
+
+  bindInput('propScreenTitle', (el) => { sc.title = el.value; });
+  bindInput('propAccent', (el) => { sc.accentColor = el.value; });
+  bindInput('propScrBg', (el) => { sc.bgColor = el.value; });
+
+  if (!selectedComp) return;
+
+  document.getElementById('propId')?.addEventListener('change', (e) => {
+    const nv = (e.target as HTMLInputElement).value.trim();
+    if (nv && !sc.components.some((c) => c.id === nv)) {
+      const old = selectedComp.id;
+      selectedComp.id = nv;
+      selectedCompId = nv;
+      sc.components.forEach((c) => { if (c.parentId === old) c.parentId = nv; });
+      sc.events.forEach((ev) => { if (ev.targetId === old) ev.targetId = nv; });
+      commitHistory();
+      resetRuntime();
+      renderAll();
+    }
+  });
+
+  document.getElementById('propParent')?.addEventListener('change', (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    selectedComp.parentId = val || undefined;
+    commitHistory();
+    resetRuntime();
+    renderAll();
+  });
+
+  bindInput('propText', (el) => { selectedComp.props.text = el.value; });
+  bindInput('propPh', (el) => { selectedComp.props.placeholder = el.value; });
+  bindInput('propItems', (el) => { selectedComp.props.items = el.value; });
+  bindInput('propChtLabels', (el) => { selectedComp.props.chartLabels = el.value; });
+  bindInput('propChtValues', (el) => { selectedComp.props.chartValues = el.value; });
+  bindInput('propImgUrl', (el) => { selectedComp.props.imageUrl = el.value; });
+  bindInput('propUrl', (el) => { selectedComp.props.url = el.value; });
+  bindInput('propLat', (el) => { selectedComp.props.lat = Number(el.value) || 0; });
+  bindInput('propLng', (el) => { selectedComp.props.lng = Number(el.value) || 0; });
+  bindInput('propVal', (el) => { selectedComp.props.value = Number(el.value) || 0; });
+  bindInput('propMax', (el) => { selectedComp.props.max = Number(el.value) || 5; });
+  bindInput('propInterval', (el) => { selectedComp.props.intervalMs = Number(el.value) || 1000; });
+  bindInput('propFs', (el) => { selectedComp.props.fontSize = Number(el.value) || 14; });
+  bindInput('propTc', (el) => { selectedComp.props.textColor = el.value; });
+  bindInput('propBg', (el) => { selectedComp.props.bgColor = el.value; });
+  bindInput('propStroke', (el) => { selectedComp.props.strokeColor = el.value; });
+
+  document.getElementById('propChtType')?.addEventListener('change', (e) => {
+    selectedComp.props.chartType = (e.target as HTMLSelectElement).value as 'bar' | 'line' | 'pie';
+    commitHistory();
+    refreshDesignerAndRunner();
+  });
+  document.getElementById('propNumOnly')?.addEventListener('change', (e) => {
+    selectedComp.props.numbersOnly = (e.target as HTMLInputElement).checked;
+    commitHistory();
+    refreshDesignerAndRunner();
+  });
+  document.getElementById('propPwd')?.addEventListener('change', (e) => {
+    selectedComp.props.passwordMode = (e.target as HTMLInputElement).checked;
+    commitHistory();
+    refreshDesignerAndRunner();
+  });
+  document.getElementById('propMulti')?.addEventListener('change', (e) => {
+    selectedComp.props.multiline = (e.target as HTMLInputElement).checked;
+    commitHistory();
+    refreshDesignerAndRunner();
+  });
+  document.getElementById('propTmrEn')?.addEventListener('change', (e) => {
+    selectedComp.props.timerEnabled = (e.target as HTMLInputElement).checked;
+    commitHistory();
+    refreshDesignerAndRunner();
+  });
+  document.getElementById('propImgFile')?.addEventListener('change', (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      selectedComp.props.imageUrl = String(reader.result || '');
+      commitHistory();
+      renderAll();
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 function renderAll() {
   const app = document.getElementById('app');
   if (!app) return;
 
-  const selectedComp = project.components.find((c) => c.id === selectedCompId);
+  const sc = activeScreen();
+  if (!sc.components.some((c) => c.id === selectedCompId)) {
+    selectedCompId = sc.components[0]?.id || '';
+  }
+  if (!sc.events.some((e) => e.id === selectedHatId) && !project.procedures.some((p) => p.id === selectedHatId)) {
+    selectedHatId = sc.events[0]?.id || project.procedures[0]?.id || '';
+    targetPath = 'root';
+  }
 
   app.innerHTML = `
     <header class="ide-header">
       <div class="brand-area">
-        <img src="/logo.svg" alt="KampüsCep Studio" width="32" height="32" style="border-radius:7px;" />
-        <div>
-          <div class="brand-title">KampüsCep Mobil Studio</div>
-        </div>
-        <span class="brand-sub">Bilişim Teknolojileri · Görsel IDE</span>
+        <img src="/logo.svg" alt="KampüsCep Studio" width="32" height="32" style="border-radius:8px;" />
+        <div><div class="brand-title">KampüsCep Mobil Studio</div></div>
+        <span class="brand-sub">v2.0 · 36 Bileşen + AI + Çoklu Ekran</span>
       </div>
 
       <div class="mode-switcher" role="tablist">
-        <button type="button" class="mode-btn ${activeTab === 'designer' ? 'active' : ''}" data-tab="designer">🎨 Designer (Tasarım)</button>
-        <button type="button" class="mode-btn ${activeTab === 'blocks' ? 'active' : ''}" data-tab="blocks">🧩 Blocks (Bloklar)</button>
-        <button type="button" class="mode-btn ${activeTab === 'code' ? 'active' : ''}" data-tab="code">💻 JS Kod Önizleme</button>
+        <button type="button" class="mode-btn ${activeTab === 'designer' ? 'active' : ''}" data-tab="designer">🎨 Designer</button>
+        <button type="button" class="mode-btn ${activeTab === 'blocks' ? 'active' : ''}" data-tab="blocks">🧩 Blocks</button>
+        <button type="button" class="mode-btn ${activeTab === 'code' ? 'active' : ''}" data-tab="code">💻 Kod Köprüsü</button>
       </div>
 
       <div class="header-tools">
+        <button type="button" class="hdr-btn" id="undoBtn" title="Geri Al (Ctrl+Z)" ${historyIdx <= 0 ? 'disabled' : ''}>↩</button>
+        <button type="button" class="hdr-btn" id="redoBtn" title="İleri Al (Ctrl+Y)" ${historyIdx >= history.length - 1 ? 'disabled' : ''}>↪</button>
         <select id="templatePicker" class="hdr-select" title="Hazır şablon yükle">
-          <option value="">📂 Şablon Seç / Yükle...</option>
-          ${STARTER_TEMPLATES.map((t) => `<option value="${t.id}">${t.title}</option>`).join('')}
+          <option value="">📂 Şablon Yükle (6)...</option>
+          ${STARTER_TEMPLATES.map((t) => `<option value="${t.id}">${esc(t.title)}</option>`).join('')}
         </select>
-        <button type="button" class="hdr-btn primary" id="openTestWindowBtn">▶ Test in Web Penceresi</button>
-        <button type="button" class="hdr-btn amber" id="exportHtmlBtn">📦 HTML Uygulama İndir</button>
+        <button type="button" class="hdr-btn" id="importJsonBtn">📂 Aç</button>
+        <input type="file" id="importJsonInput" accept=".json" style="display:none;" />
         <button type="button" class="hdr-btn" id="exportJsonBtn">💾 JSON</button>
+        <button type="button" class="hdr-btn amber" id="exportHtmlBtn">📦 HTML5 / PWA</button>
+        <button type="button" class="hdr-btn primary" id="openTestWindowBtn">▶ Test in Web</button>
         <button type="button" class="hdr-btn" id="themeBtn">◐ Tema</button>
       </div>
     </header>
 
+    ${activeTab !== 'code' ? `
+      <div class="screen-bar">
+        <span style="font-size:0.74rem;font-weight:700;color:var(--text-muted);">Ekranlar:</span>
+        ${project.screens
+          .map(
+            (s) => `<button type="button" class="screen-tab ${s.id === sc.id ? 'active' : ''}" data-sel-scr="${esc(s.id)}">📱 ${esc(s.id)}</button>`
+          )
+          .join('')}
+        <button type="button" class="screen-act-btn" id="addScreenBtn">+ Ekran Ekle</button>
+        <button type="button" class="screen-act-btn" id="delScreenBtn" ${project.screens.length <= 1 ? 'disabled' : ''}>🗑 Sil</button>
+        <span style="margin-left:auto;font-size:0.72rem;color:var(--text-muted);">Proje: <strong>${esc(project.name)}</strong></span>
+      </div>
+    ` : ''}
+
     <div class="ide-workspace ${activeTab === 'blocks' ? 'blocks-mode' : activeTab === 'code' ? 'code-mode' : ''}">
       ${activeTab === 'designer' ? `
         <aside class="pane">
-          <div class="pane-head"><span>Bileşen Paleti (Palette)</span></div>
-          <div class="pane-body" id="paletteMount"></div>
+          <div class="pane-head" style="gap:4px;">
+            <button type="button" class="mini-subtab ${leftSubTab === 'palette' ? 'active' : ''}" id="subTabPal">Palet (36)</button>
+            <button type="button" class="mini-subtab ${leftSubTab === 'tree' ? 'active' : ''}" id="subTabTree">Ağaç (${sc.components.length})</button>
+          </div>
+          <div class="pane-body" id="leftMount"></div>
         </aside>
 
         <section class="designer-stage" id="designerCanvas">
-          <div style="font-size:0.78rem;font-weight:700;color:var(--text-muted);margin-bottom:0.5rem;">
-            📱 Ekran Tasarımı — Eklemek için soldan bileşen seç, düzenlemek için bileşene tıkla
+          <div style="font-size:0.76rem;font-weight:700;color:var(--text-muted);margin-bottom:0.45rem;">
+            📱 Sürükle-bırak ile sırala • Row / Card içine bağlamak için Özelliklerden "Parent" seç
           </div>
           <div class="design-phone">
-            <div class="design-screen" style="background:${project.bgColor};">
-              <div class="phone-appbar" style="background:${project.accentColor};">
-                <span>${project.screenTitle}</span>
-                <span style="font-size:0.72rem;opacity:0.85;">${project.name}</span>
+            <div class="design-screen" id="designScreenBox" style="background:${sc.bgColor};">
+              <div class="phone-appbar" id="designPhoneBar" style="background:${sc.accentColor};">
+                <span data-scr-title>${esc(sc.title)}</span>
+                <span style="font-size:0.7rem;opacity:0.85;">${esc(sc.id)}</span>
               </div>
               <div class="design-items" id="designItemsMount"></div>
             </div>
           </div>
           <div class="nv-tray">
-            <div style="font-size:0.72rem;font-weight:700;color:var(--text-muted);margin-bottom:4px;">⚙️ Görünmeyen Bileşenler (Clock, TinyDB, TTS, Notifier):</div>
+            <div style="font-size:0.71rem;font-weight:700;color:var(--text-muted);margin-bottom:4px;">⚙️ Görünmeyen Bileşenler (Sensör, API, DB, AI):</div>
             <div id="nvMount"></div>
           </div>
         </section>
@@ -510,9 +886,15 @@ function renderAll() {
         <section class="blocks-canvas" id="blocksCanvasMount"></section>
       ` : `
         <section class="pane" style="border-right:1px solid var(--border-light);">
-          <div class="pane-head"><span>Otomatik Üretilen JavaScript Kodu (Blok -> Kod Köprüsü)</span></div>
+          <div class="pane-head">
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button type="button" class="mini-subtab ${codeLang === 'js' ? 'active' : ''}" id="codeJsBtn">JavaScript (ES6)</button>
+              <button type="button" class="mini-subtab ${codeLang === 'python' ? 'active' : ''}" id="codePyBtn">Python / Sözde Kod</button>
+            </div>
+            <button type="button" class="hdr-btn primary" id="copyCodeBtn">📋 Kopyala</button>
+          </div>
           <div class="pane-body">
-            <pre style="margin:0;background:#0f172a;color:#e2e8f0;padding:1rem;border-radius:8px;font-family:var(--font-mono);font-size:0.84rem;line-height:1.55;overflow:auto;"><code>${generateJsPreview(project).replace(/</g, '&lt;')}</code></pre>
+            <pre style="margin:0;background:#09090b;color:#e4e4e7;padding:1rem;border-radius:12px;font-family:var(--font-mono);font-size:0.84rem;line-height:1.58;overflow:auto;"><code id="codePreviewBox">${esc(codeLang === 'js' ? generateJsPreview(project) : generatePythonPreview(project))}</code></pre>
           </div>
         </section>
       `}
@@ -520,7 +902,12 @@ function renderAll() {
       <aside class="runner-pane">
         <div class="pane-head">
           <span>📱 Canlı Test in Web</span>
-          <button type="button" id="resetRunBtn" style="background:var(--brand);color:#fff;border:none;border-radius:4px;padding:2px 8px;font-size:0.72rem;font-weight:700;cursor:pointer;">↺ Yeniden Başlat</button>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <button type="button" class="dev-sz-btn ${deviceSize === 'sm' ? 'active' : ''}" data-sz="sm">S</button>
+            <button type="button" class="dev-sz-btn ${deviceSize === 'md' ? 'active' : ''}" data-sz="md">M</button>
+            <button type="button" class="dev-sz-btn ${deviceSize === 'lg' ? 'active' : ''}" data-sz="lg">L</button>
+            <button type="button" id="resetRunBtn" style="background:var(--brand);color:#fff;border:none;border-radius:6px;padding:3px 8px;font-size:0.7rem;font-weight:700;cursor:pointer;">↺</button>
+          </div>
         </div>
         <div class="runner-stage" id="runnerMountSide"></div>
       </aside>
@@ -530,13 +917,13 @@ function renderAll() {
       <div class="tiw-modal-backdrop" id="tiwBackdrop">
         <div class="tiw-window">
           <div class="tiw-titlebar">
-            <span>▶ Test in Web — ${project.screenTitle}</span>
+            <span>▶ Test in Web — ${esc(sc.title)}</span>
             <div style="display:flex;gap:6px;">
               <button type="button" class="hdr-btn" id="modalRestartBtn">↺ Sıfırla</button>
               <button type="button" class="hdr-btn" id="closeTestWindowBtn">✕ Kapat</button>
             </div>
           </div>
-          <div class="runner-stage" id="runnerMountModal" style="background:var(--bg-sidebar);"></div>
+          <div class="runner-stage" id="runnerMountModal" style="background:var(--bg-sidebar);max-height:82vh;"></div>
         </div>
       </div>
     ` : ''}
@@ -549,6 +936,8 @@ function renderAll() {
       renderAll();
     });
   });
+  document.getElementById('undoBtn')?.addEventListener('click', undo);
+  document.getElementById('redoBtn')?.addEventListener('click', redo);
 
   const tplPicker = document.getElementById('templatePicker') as HTMLSelectElement | null;
   if (tplPicker) {
@@ -556,9 +945,10 @@ function renderAll() {
       const tpl = STARTER_TEMPLATES.find((t) => t.id === tplPicker.value);
       if (tpl) {
         project = structuredClone(tpl.project);
-        selectedCompId = project.components[0]?.id || '';
-        selectedEventId = project.events[0]?.id || '';
-        saveProject();
+        selectedCompId = activeScreen().components[0]?.id || '';
+        selectedHatId = activeScreen().events[0]?.id || '';
+        targetPath = 'root';
+        commitHistory();
         resetRuntime();
         renderAll();
       }
@@ -568,27 +958,34 @@ function renderAll() {
   document.getElementById('themeBtn')?.addEventListener('click', () => {
     if (document.documentElement.getAttribute('data-theme') === 'dark') {
       document.documentElement.removeAttribute('data-theme');
+      try { localStorage.setItem(THEME_KEY, 'light'); } catch { /* ignore */ }
     } else {
       document.documentElement.setAttribute('data-theme', 'dark');
+      try { localStorage.setItem(THEME_KEY, 'dark'); } catch { /* ignore */ }
     }
   });
 
-  document.getElementById('openTestWindowBtn')?.addEventListener('click', () => {
-    testWindowOpen = true;
-    resetRuntime();
-    renderAll();
+  document.getElementById('importJsonBtn')?.addEventListener('click', () => {
+    (document.getElementById('importJsonInput') as HTMLInputElement | null)?.click();
   });
-  document.getElementById('closeTestWindowBtn')?.addEventListener('click', () => {
-    testWindowOpen = false;
-    renderAll();
-  });
-  document.getElementById('modalRestartBtn')?.addEventListener('click', () => {
-    resetRuntime();
-    renderRunnerMount(document.getElementById('runnerMountModal'));
-  });
-  document.getElementById('resetRunBtn')?.addEventListener('click', () => {
-    resetRuntime();
-    renderRunnerMount(document.getElementById('runnerMountSide'));
+  document.getElementById('importJsonInput')?.addEventListener('change', (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = migrateProject(JSON.parse(String(reader.result || '')));
+        if (parsed) {
+          project = parsed;
+          commitHistory();
+          resetRuntime();
+          renderAll();
+        }
+      } catch {
+        alert('Geçersiz JSON proje dosyası.');
+      }
+    };
+    reader.readAsText(file);
   });
 
   document.getElementById('exportHtmlBtn')?.addEventListener('click', () => {
@@ -608,309 +1005,218 @@ function renderAll() {
     a.click();
   });
 
+  document.getElementById('openTestWindowBtn')?.addEventListener('click', () => {
+    testWindowOpen = true;
+    resetRuntime();
+    renderAll();
+  });
+  document.getElementById('closeTestWindowBtn')?.addEventListener('click', () => {
+    testWindowOpen = false;
+    renderAll();
+  });
+  document.getElementById('modalRestartBtn')?.addEventListener('click', () => {
+    resetRuntime();
+    refreshRunners();
+  });
+  document.getElementById('resetRunBtn')?.addEventListener('click', () => {
+    resetRuntime();
+    refreshRunners();
+  });
+
+  app.querySelectorAll('[data-sz]').forEach((b) => {
+    b.addEventListener('click', () => {
+      deviceSize = b.getAttribute('data-sz') as typeof deviceSize;
+      renderAll();
+    });
+  });
+
+  // Screen bar
+  app.querySelectorAll('[data-sel-scr]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const sid = b.getAttribute('data-sel-scr');
+      if (sid) {
+        project.activeScreenId = sid;
+        selectedCompId = activeScreen().components[0]?.id || '';
+        selectedHatId = activeScreen().events[0]?.id || '';
+        targetPath = 'root';
+        saveProject();
+        resetRuntime();
+        renderAll();
+      }
+    });
+  });
+  document.getElementById('addScreenBtn')?.addEventListener('click', () => {
+    let n = project.screens.length + 1;
+    while (project.screens.some((s) => s.id === `Screen${n}`)) n++;
+    const sid = `Screen${n}`;
+    project.screens.push({
+      id: sid,
+      title: `Ekran ${n}`,
+      accentColor: '#fd3a25',
+      bgColor: '#f4f4f5',
+      components: [
+        { id: 'lbl1', type: 'Label', visible: true, props: { text: `${sid} hazır!`, fontSize: 16, bold: true, textColor: '#09090b', isVisible: true } },
+      ],
+      events: [],
+    });
+    project.activeScreenId = sid;
+    commitHistory();
+    resetRuntime();
+    renderAll();
+  });
+  document.getElementById('delScreenBtn')?.addEventListener('click', () => {
+    if (project.screens.length <= 1) return;
+    project.screens = project.screens.filter((s) => s.id !== sc.id);
+    project.activeScreenId = project.screens[0].id;
+    commitHistory();
+    resetRuntime();
+    renderAll();
+  });
+
+  // Code tab
+  document.getElementById('codeJsBtn')?.addEventListener('click', () => { codeLang = 'js'; renderAll(); });
+  document.getElementById('codePyBtn')?.addEventListener('click', () => { codeLang = 'python'; renderAll(); });
+  document.getElementById('copyCodeBtn')?.addEventListener('click', () => {
+    const code = codeLang === 'js' ? generateJsPreview(project) : generatePythonPreview(project);
+    navigator.clipboard?.writeText(code).catch(() => {});
+  });
+
   // Designer mounts
   if (activeTab === 'designer') {
-    const palMount = document.getElementById('paletteMount');
-    if (palMount) {
-      const groups: Array<typeof COMPONENT_PALETTE[number]['group']> = [
-        'Arayüz',
-        'Giriş & Seçim',
-        'Liste & Görsel',
-        'Görünmeyen (Sensör & Veri)',
-      ];
-      for (const g of groups) {
-        const gt = document.createElement('div');
-        gt.className = 'palette-group-title';
-        gt.textContent = g;
-        palMount.appendChild(gt);
-        for (const item of COMPONENT_PALETTE.filter((x) => x.group === g)) {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = 'palette-btn';
-          b.innerHTML = `<span>${item.icon}</span><span>${item.labelTr}</span><span class="palette-en">${item.labelEn}</span>`;
-          b.onclick = () => addComponent(item.type);
-          palMount.appendChild(b);
-        }
-      }
-    }
+    document.getElementById('subTabPal')?.addEventListener('click', () => { leftSubTab = 'palette'; renderAll(); });
+    document.getElementById('subTabTree')?.addEventListener('click', () => { leftSubTab = 'tree'; renderAll(); });
 
-    const itemsMount = document.getElementById('designItemsMount');
-    if (itemsMount) {
-      const previewMap: Record<string, ComponentInstance['props']> = {};
-      project.components.forEach((c) => { previewMap[c.id] = c.props; });
-      renderPhoneUI(itemsMount, previewMap, false);
+    const leftMount = document.getElementById('leftMount');
+    if (leftMount) {
+      if (leftSubTab === 'palette') renderPaletteInto(leftMount);
+      else renderComponentTree(leftMount);
     }
-
-    const nvMount = document.getElementById('nvMount');
-    if (nvMount) {
-      const nvs = project.components.filter((c) => !c.visible);
-      if (!nvs.length) {
-        nvMount.innerHTML = '<span style="font-size:0.74rem;color:var(--text-muted);">Henüz görünmeyen bileşen yok.</span>';
-      } else {
-        nvs.forEach((nv) => {
-          const ch = document.createElement('span');
-          ch.className = `nv-chip ${nv.id === selectedCompId ? 'selected' : ''}`;
-          ch.textContent = `⚙️ ${nv.id} (${nv.type})`;
-          ch.onclick = () => { selectedCompId = nv.id; renderAll(); };
-          nvMount.appendChild(ch);
-        });
-      }
-    }
+    refreshDesignerStage();
 
     const propsMount = document.getElementById('propsMount');
-    if (propsMount) {
-      let html = `
-        <div style="padding-bottom:0.65rem;margin-bottom:0.65rem;border-bottom:1px solid var(--border-light);">
-          <div class="prop-field"><label>Ekran Başlığı (Screen1.Title)</label><input id="propScreenTitle" class="prop-input" value="${project.screenTitle}" /></div>
-          <div class="prop-field"><label>Tema Rengi</label><input id="propAccent" type="color" class="prop-input" style="height:32px;padding:2px;" value="${project.accentColor}" /></div>
-        </div>
-      `;
-      if (selectedComp) {
-        const p = selectedComp.props;
-        html += `<div style="font-weight:800;font-size:0.84rem;margin-bottom:0.5rem;color:var(--brand);">Seçili: ${selectedComp.id} (${selectedComp.type})</div>`;
-        html += `<div class="prop-field"><label>Bileşen Adı (ID)</label><input id="propId" class="prop-input" value="${selectedComp.id}" /></div>`;
-        if (selectedComp.visible && selectedComp.type !== 'Divider' && selectedComp.type !== 'Image' && selectedComp.type !== 'Slider' && selectedComp.type !== 'ProgressBar') {
-          html += `<div class="prop-field"><label>Yazı (Text)</label><input id="propText" class="prop-input" value="${p.text ?? ''}" /></div>`;
-        }
-        if (selectedComp.type === 'TextBox') {
-          html += `<div class="prop-field"><label>İpucu (Placeholder)</label><input id="propPh" class="prop-input" value="${p.placeholder ?? ''}" /></div>`;
-        }
-        if (selectedComp.type === 'ListView' || selectedComp.type === 'Spinner') {
-          html += `<div class="prop-field"><label>Liste Öğeleri (virgülle ayır)</label><input id="propItems" class="prop-input" value="${p.items ?? ''}" /></div>`;
-        }
-        if (selectedComp.type === 'Button' || selectedComp.type === 'Label') {
-          html += `<div class="prop-field"><label>Yazı Boyutu (px)</label><input id="propFs" type="number" class="prop-input" value="${p.fontSize ?? 14}" /></div>`;
-          html += `<div class="prop-field"><label>Yazı Rengi</label><input id="propTc" type="color" class="prop-input" style="height:30px;padding:2px;" value="${p.textColor || '#0f172a'}" /></div>`;
-        }
-        if (selectedComp.type === 'Button') {
-          html += `<div class="prop-field"><label>Arka Plan Rengi</label><input id="propBg" type="color" class="prop-input" style="height:30px;padding:2px;" value="${p.bgColor || '#0f766e'}" /></div>`;
-        }
-      }
-      propsMount.innerHTML = html;
-
-      document.getElementById('propScreenTitle')?.addEventListener('input', (e) => {
-        project.screenTitle = (e.target as HTMLInputElement).value;
-        saveProject();
-        renderAll();
-      });
-      document.getElementById('propAccent')?.addEventListener('input', (e) => {
-        project.accentColor = (e.target as HTMLInputElement).value;
-        saveProject();
-        renderAll();
-      });
-      if (selectedComp) {
-        document.getElementById('propId')?.addEventListener('change', (e) => {
-          const nv = (e.target as HTMLInputElement).value.trim();
-          if (nv && !project.components.some((c) => c.id === nv)) {
-            const old = selectedComp.id;
-            selectedComp.id = nv;
-            selectedCompId = nv;
-            project.events.forEach((ev) => { if (ev.targetId === old) ev.targetId = nv; });
-            saveProject();
-            resetRuntime();
-            renderAll();
-          }
-        });
-        document.getElementById('propText')?.addEventListener('input', (e) => {
-          selectedComp.props.text = (e.target as HTMLInputElement).value;
-          saveProject();
-          resetRuntime();
-          renderAll();
-        });
-        document.getElementById('propPh')?.addEventListener('input', (e) => {
-          selectedComp.props.placeholder = (e.target as HTMLInputElement).value;
-          saveProject();
-          resetRuntime();
-          renderAll();
-        });
-        document.getElementById('propItems')?.addEventListener('input', (e) => {
-          selectedComp.props.items = (e.target as HTMLInputElement).value;
-          saveProject();
-          resetRuntime();
-          renderAll();
-        });
-        document.getElementById('propFs')?.addEventListener('input', (e) => {
-          selectedComp.props.fontSize = Number((e.target as HTMLInputElement).value) || 14;
-          saveProject();
-          resetRuntime();
-          renderAll();
-        });
-        document.getElementById('propTc')?.addEventListener('input', (e) => {
-          selectedComp.props.textColor = (e.target as HTMLInputElement).value;
-          saveProject();
-          resetRuntime();
-          renderAll();
-        });
-        document.getElementById('propBg')?.addEventListener('input', (e) => {
-          selectedComp.props.bgColor = (e.target as HTMLInputElement).value;
-          saveProject();
-          resetRuntime();
-          renderAll();
-        });
-      }
-    }
+    if (propsMount) renderPropertiesPane(propsMount);
   }
 
   // Blocks mounts
   if (activeTab === 'blocks') {
-    const drawer = document.getElementById('blockDrawerMount');
-    const canvas = document.getElementById('blocksCanvasMount');
-    if (drawer) {
-      const btnComps = project.components.filter((c) => c.type === 'Button');
-      const firstLbl = project.components.find((c) => c.type === 'Label') || project.components[0];
-      const firstList = project.components.find((c) => c.type === 'ListView');
-
-      drawer.innerHTML = `
-        <div class="palette-group-title">1. Olay Blokları (Events)</div>
-        ${btnComps.map((b) => `<button type="button" class="palette-btn" data-add-ev="${b.id}:Click" style="border-left:4px solid #B8860B;">⚡ when ${b.id}.Click do</button>`).join('')}
-        <button type="button" class="palette-btn" data-add-ev="Screen1:Initialize" style="border-left:4px solid #B8860B;">⚡ when Screen1.Initialize do</button>
-
-        <div class="palette-group-title">2. Seçili Olaya Komut Ekle</div>
-        <button type="button" class="palette-btn" id="blkAddSetProp" style="border-left:4px solid #42854A;">🟢 set ${firstLbl?.id || 'lbl1'}.Text to "..."</button>
-        <button type="button" class="palette-btn" id="blkAddNotif" style="border-left:4px solid #7D5BA6;">🟣 call Notifier.ShowAlert</button>
-        <button type="button" class="palette-btn" id="blkAddTts" style="border-left:4px solid #7D5BA6;">🔊 call TextToSpeech.Speak</button>
-        <button type="button" class="palette-btn" id="blkAddIf" style="border-left:4px solid #B18E35;">🟨 if ... then ... else</button>
-        <button type="button" class="palette-btn" id="blkAddTiny" style="border-left:4px solid #7D5BA6;">💾 call TinyDB.StoreValue</button>
-        ${firstList ? `<button type="button" class="palette-btn" id="blkAddList" style="border-left:4px solid #49A6D4;">🔵 ${firstList.id}.AddItem</button>` : ''}
-
-        <div class="palette-group-title">3. Global Değişkenler</div>
-        <div style="display:flex;gap:4px;margin-bottom:6px;">
-          <input id="newVarName" class="prop-input" placeholder="Ad (örn: puan)" />
-          <button type="button" id="addVarBtn" class="hdr-btn primary">+ Ekle</button>
-        </div>
-        ${project.variables.map((v) => `<div style="font-size:0.78rem;padding:4px 6px;background:#D05F2D;color:#fff;border-radius:4px;margin-bottom:3px;font-family:var(--font-mono);">initialize global ${v.name} = "${v.initialValue}"</div>`).join('')}
-      `;
-
-      drawer.querySelectorAll('[data-add-ev]').forEach((b) => {
-        b.addEventListener('click', () => {
-          const [t, ev] = (b.getAttribute('data-add-ev') || '').split(':');
-          const newEv: EventHatBlock = { id: uid('ev'), targetId: t, event: ev as EventHatBlock['event'], body: [] };
-          project.events.push(newEv);
-          selectedEventId = newEv.id;
-          saveProject();
+    const drawerEl = document.getElementById('blockDrawerMount');
+    const canvasEl = document.getElementById('blocksCanvasMount');
+    if (drawerEl && canvasEl) {
+      renderBlocksWorkspace({
+        drawerEl,
+        canvasEl,
+        project,
+        screen: sc,
+        selectedHatId,
+        targetPath,
+        drawerQuery,
+        onDrawerQuery: (q) => {
+          drawerQuery = q;
           renderAll();
-        });
-      });
-
-      document.getElementById('blkAddSetProp')?.addEventListener('click', () => {
-        addBlockToSelectedEvent({
-          id: uid('st'),
-          type: 'setProperty',
-          targetId: firstLbl?.id || 'lbl1',
-          prop: 'text',
-          expr: { kind: 'literal', value: 'Merhaba!' },
-        });
-      });
-      document.getElementById('blkAddNotif')?.addEventListener('click', () => {
-        addBlockToSelectedEvent({
-          id: uid('st'),
-          type: 'callNotifier',
-          mode: 'alert',
-          expr: { kind: 'literal', value: 'İşlem tamamlandı!' },
-        });
-      });
-      document.getElementById('blkAddTts')?.addEventListener('click', () => {
-        addBlockToSelectedEvent({
-          id: uid('st'),
-          type: 'callTTS',
-          expr: { kind: 'literal', value: 'Merhaba öğrenci' },
-        });
-      });
-      document.getElementById('blkAddIf')?.addEventListener('click', () => {
-        const firstTxt = project.components.find((c) => c.type === 'TextBox');
-        const cond: ValueExpr = firstTxt
-          ? { kind: 'textOp', op: 'isEmpty', a: { kind: 'prop', targetId: firstTxt.id, prop: 'text' } }
-          : { kind: 'literal', value: 'true' };
-        addBlockToSelectedEvent({
-          id: uid('st'),
-          type: 'ifBlock',
-          condition: cond,
-          thenBody: [{ id: uid('st'), type: 'callNotifier', mode: 'alert', expr: { kind: 'literal', value: 'Koşul sağlandı!' } }],
-          elseBody: [],
-        });
-      });
-      document.getElementById('blkAddTiny')?.addEventListener('click', () => {
-        const firstTxt = project.components.find((c) => c.type === 'TextBox');
-        addBlockToSelectedEvent({
-          id: uid('st'),
-          type: 'tinyDbStore',
-          tag: 'kayit',
-          expr: firstTxt ? { kind: 'prop', targetId: firstTxt.id, prop: 'text' } : { kind: 'literal', value: 'veri' },
-        });
-      });
-      document.getElementById('blkAddList')?.addEventListener('click', () => {
-        const firstTxt = project.components.find((c) => c.type === 'TextBox');
-        if (firstList) {
-          addBlockToSelectedEvent({
-            id: uid('st'),
-            type: 'listAdd',
-            targetId: firstList.id,
-            expr: firstTxt ? { kind: 'prop', targetId: firstTxt.id, prop: 'text' } : { kind: 'literal', value: 'Yeni Öğe' },
-          });
-        }
-      });
-      document.getElementById('addVarBtn')?.addEventListener('click', () => {
-        const inp = document.getElementById('newVarName') as HTMLInputElement;
-        const name = inp.value.trim().replace(/\s+/g, '_');
-        if (name && !project.variables.some((v) => v.name === name)) {
-          project.variables.push({ name, initialValue: '0' });
-          saveProject();
+          const inp = document.getElementById('blkSearch') as HTMLInputElement | null;
+          if (inp) { inp.focus(); inp.setSelectionRange(q.length, q.length); }
+        },
+        onSelectHat: (hatId, path = 'root') => {
+          selectedHatId = hatId;
+          targetPath = path;
+          renderAll();
+        },
+        onAddEventHat: (targetId, event: EventTypeName) => {
+          const newEv: EventHatBlock = { id: uid('ev'), targetId, event, body: [] };
+          sc.events.push(newEv);
+          selectedHatId = newEv.id;
+          targetPath = 'root';
+          commitHistory();
+          renderAll();
+        },
+        onDeleteEventHat: (idx) => {
+          sc.events.splice(idx, 1);
+          selectedHatId = sc.events[0]?.id || '';
+          targetPath = 'root';
+          commitHistory();
           resetRuntime();
           renderAll();
-        }
-      });
-    }
-
-    if (canvas) {
-      canvas.innerHTML = '';
-      if (!project.events.length) {
-        canvas.innerHTML = '<div style="padding:2rem;text-align:center;color:var(--text-muted);">Soldan bir Olay Bloğu (when ...Click do) ekleyerek kodlamaya başla!</div>';
-      }
-      project.events.forEach((ev, eIdx) => {
-        const hat = document.createElement('div');
-        hat.className = 'hat-block';
-        hat.style.outline = ev.id === selectedEventId ? '3px solid #38bdf8' : 'none';
-        hat.onclick = () => {
-          if (selectedEventId !== ev.id) {
-            selectedEventId = ev.id;
+        },
+        onAddProcedure: (name) => {
+          const clean = name.trim().replace(/\s+/g, '_');
+          if (!clean || project.procedures.some((p) => p.name === clean)) return;
+          const proc = { id: uid('proc'), name: clean, body: [] };
+          project.procedures.push(proc);
+          selectedHatId = proc.id;
+          targetPath = 'root';
+          commitHistory();
+          renderAll();
+        },
+        onDeleteProcedure: (idx) => {
+          project.procedures.splice(idx, 1);
+          selectedHatId = sc.events[0]?.id || '';
+          targetPath = 'root';
+          commitHistory();
+          resetRuntime();
+          renderAll();
+        },
+        onAddStatement: (st: StatementBlock) => {
+          let body = resolveTargetBody(sc, project, selectedHatId, targetPath);
+          if (!body) {
+            const firstBtn = sc.components.find((c) => c.type === 'Button') || sc.components[0];
+            const ev: EventHatBlock = {
+              id: uid('ev'),
+              targetId: firstBtn ? firstBtn.id : sc.id,
+              event: firstBtn ? 'Click' : 'Initialize',
+              body: [],
+            };
+            sc.events.push(ev);
+            selectedHatId = ev.id;
+            targetPath = 'root';
+            body = ev.body;
+          }
+          body.push(st);
+          commitHistory();
+          resetRuntime();
+          renderAll();
+        },
+        onAddGlobalVar: (name, initialValue) => {
+          if (!project.variables.some((v) => v.name === name)) {
+            project.variables.push({ name, initialValue });
+            commitHistory();
+            resetRuntime();
             renderAll();
           }
-        };
-        const head = document.createElement('div');
-        head.className = 'hat-head';
-        head.innerHTML = `<span>🧩 when ${ev.targetId}.${ev.event} do ${ev.id === selectedEventId ? '(Seçili)' : ''}</span>`;
-        const delEv = document.createElement('button');
-        delEv.type = 'button';
-        delEv.textContent = 'Olayı Sil';
-        delEv.style.cssText = 'background:rgba(0,0,0,0.28);border:none;color:#fff;border-radius:4px;padding:2px 7px;cursor:pointer;font-size:0.72rem;';
-        delEv.onclick = (e) => {
-          e.stopPropagation();
-          project.events.splice(eIdx, 1);
-          selectedEventId = project.events[0]?.id || '';
-          saveProject();
+        },
+        onDeleteGlobalVar: (idx) => {
+          project.variables.splice(idx, 1);
+          commitHistory();
           resetRuntime();
           renderAll();
-        };
-        head.appendChild(delEv);
-        hat.appendChild(head);
-
-        const body = document.createElement('div');
-        body.className = 'hat-body';
-        if (!ev.body.length) {
-          body.innerHTML = '<span style="font-size:0.75rem;opacity:0.85;">Bu olayı seç ve soldan komut blokları ekle...</span>';
-        } else {
-          ev.body.forEach((st, sIdx) => body.appendChild(renderStmtBlock(st, ev, ev.body, sIdx)));
-        }
-        hat.appendChild(body);
-        canvas.appendChild(hat);
+        },
+        onMutate: () => {
+          commitHistory();
+          resetRuntime();
+          renderAll();
+        },
       });
     }
   }
 
-  renderRunnerMount(document.getElementById('runnerMountSide'));
-  if (testWindowOpen) renderRunnerMount(document.getElementById('runnerMountModal'));
+  refreshRunners();
 }
 
+// Keyboard Undo/Redo shortcuts
+window.addEventListener('keydown', (e) => {
+  const tag = (e.target as HTMLElement)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    undo();
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+    e.preventDefault();
+    redo();
+  }
+});
+
+// Keep TINYDB_PREFIX referenced cleanly
+void TINYDB_PREFIX;
+
 resetRuntime();
-startClockLoop();
 renderAll();
+startClockLoop();

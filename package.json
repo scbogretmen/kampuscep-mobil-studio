@@ -1,9 +1,12 @@
 {
   "name": "kampuscep-mobil-studio",
   "type": "module",
-  "version": "1.0.0",
-  "private": true,
-  "description": "MTAL Bilişim Teknolojileri - Tarayıcı Tabanlı Görsel Mobil Uygulama Geliştirme Stüdyosu (Designer + Blocks + Test in Web)",
+  "version": "2.0.0",
+  "private": false,
+  "license": "MIT",
+  "homepage": "https://mobilapp.mehmetkarahan.com",
+  "repository": "https://github.com/scbogretmen/kampuscep-mobil-studio",
+  "description": "Browser-based visual mobile application IDE (Designer + Visual Blocks + Live Test in Web + HTML5/PWA Export)",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

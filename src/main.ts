@@ -13,6 +13,7 @@ import {
   type RuntimeCallbacks,
   type RuntimeState,
 } from './runtime';
+import { kurRehber } from './rehber';
 import { STARTER_TEMPLATES } from './templates';
 import {
   migrateProject,
@@ -81,6 +82,7 @@ let targetPath = 'root';
 let runtime: RuntimeState = createRuntimeState(project);
 let testWindowOpen = false;
 let clockInterval: number | null = null;
+let rehber: ReturnType<typeof kurRehber> | null = null;
 const clockLastTick: Record<string, number> = {};
 
 // Undo / Redo History
@@ -601,6 +603,7 @@ function renderRunnerMount(mount: HTMLElement | null) {
 function refreshRunners() {
   renderRunnerMount(document.getElementById('runnerMountSide'));
   if (testWindowOpen) renderRunnerMount(document.getElementById('runnerMountModal'));
+  rehber?.guncelle();
 }
 
 function refreshDesignerAndRunner() {
@@ -788,6 +791,16 @@ function renderPropertiesPane(propsMount: HTMLElement) {
   });
 }
 
+function openProject(next: StudioProject) {
+  project = next;
+  selectedCompId = activeScreen().components[0]?.id || '';
+  selectedHatId = activeScreen().events[0]?.id || '';
+  targetPath = 'root';
+  commitHistory();
+  resetRuntime();
+  renderAll();
+}
+
 function renderAll() {
   const app = document.getElementById('app');
   if (!app) return;
@@ -818,6 +831,7 @@ function renderAll() {
       <div class="header-tools">
         <button type="button" class="hdr-btn" id="undoBtn" title="Geri Al (Ctrl+Z)" ${historyIdx <= 0 ? 'disabled' : ''}>↩</button>
         <button type="button" class="hdr-btn" id="redoBtn" title="İleri Al (Ctrl+Y)" ${historyIdx >= history.length - 1 ? 'disabled' : ''}>↪</button>
+        <button type="button" class="hdr-btn primary" id="rehberBtn">🧭 Adım Adım Yap</button>
         <select id="templatePicker" class="hdr-select" title="Hazır şablon yükle">
           <option value="">📂 Şablon Yükle (6)...</option>
           ${STARTER_TEMPLATES.map((t) => `<option value="${t.id}">${esc(t.title)}</option>`).join('')}
@@ -936,6 +950,7 @@ function renderAll() {
       renderAll();
     });
   });
+  document.getElementById('rehberBtn')?.addEventListener('click', () => rehber?.acKapat());
   document.getElementById('undoBtn')?.addEventListener('click', undo);
   document.getElementById('redoBtn')?.addEventListener('click', redo);
 
@@ -943,15 +958,7 @@ function renderAll() {
   if (tplPicker) {
     tplPicker.onchange = () => {
       const tpl = STARTER_TEMPLATES.find((t) => t.id === tplPicker.value);
-      if (tpl) {
-        project = structuredClone(tpl.project);
-        selectedCompId = activeScreen().components[0]?.id || '';
-        selectedHatId = activeScreen().events[0]?.id || '';
-        targetPath = 'root';
-        commitHistory();
-        resetRuntime();
-        renderAll();
-      }
+      if (tpl) openProject(structuredClone(tpl.project));
     };
   }
 
@@ -1217,6 +1224,12 @@ window.addEventListener('keydown', (e) => {
 // Keep TINYDB_PREFIX referenced cleanly
 void TINYDB_PREFIX;
 
+rehber = kurRehber(() => ({ project, runtime }), (next) => {
+  activeTab = 'designer';
+  leftSubTab = 'palette';
+  paletteQuery = '';
+  openProject(next);
+});
 resetRuntime();
 renderAll();
 startClockLoop();
